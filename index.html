@@ -139,6 +139,60 @@
       min-height: 24px;
     }
 
+    /* ── FEED ERROR BANNER ── */
+    #feed-banner {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0 calc(var(--safe-right) + 12px) 0 calc(var(--safe-left) + 12px);
+      padding: 10px 8px 10px 14px;
+      border-radius: 12px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.35;
+      max-height: 0;
+      margin-top: 0;
+      margin-bottom: 0;
+      padding-top: 0;
+      padding-bottom: 0;
+      border-top-width: 0;
+      border-bottom-width: 0;
+      overflow: hidden;
+      opacity: 0;
+      transform: translateY(-12px);
+      pointer-events: none;
+      transition: max-height 0.35s ease, margin 0.35s ease, padding 0.35s ease,
+                  opacity 0.35s ease, transform 0.35s ease;
+    }
+    #feed-banner.visible {
+      max-height: 120px;
+      margin-top: 8px;
+      padding-top: 10px;
+      padding-bottom: 10px;
+      border-top-width: 1px;
+      border-bottom-width: 1px;
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    #feed-banner-text { flex: 1; }
+    #feed-banner-close {
+      flex: none;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--text2);
+      font-size: 18px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
     /* ── LISTS (shared) ── */
     .list {
       padding: 4px var(--safe-right) calc(var(--player-height) + var(--safe-bottom) + 16px) var(--safe-left);
@@ -510,6 +564,11 @@
   </div>
 </header>
 
+<div id="feed-banner" role="status" aria-live="polite">
+  <span id="feed-banner-text"></span>
+  <button id="feed-banner-close" type="button" aria-label="Chiudi avviso">×</button>
+</div>
+
 <div id="status-bar"></div>
 <div id="storage-info">Spazio offline: <span id="storage-used">—</span></div>
 
@@ -640,7 +699,7 @@ async function fetchWithProxy(feedUrl) {
   let lastErr;
   for (const buildUrl of proxies) {
     try {
-      const res = await fetch(buildUrl(feedUrl), { signal: AbortSignal.timeout(8000) });
+      const res = await fetch(buildUrl(feedUrl), { cache: 'no-store', signal: AbortSignal.timeout(8000) });
       if (res.ok) return await res.text();
     } catch (e) { lastErr = e; }
   }
@@ -655,6 +714,9 @@ function parseRSS(xmlText, feed) {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
   if (doc.querySelector('parsererror')) throw new Error('RSS parse error');
+  if (!doc.getElementsByTagName('rss').length && !doc.getElementsByTagName('channel').length) {
+    throw new Error('Not an RSS feed');
+  }
 
   const items = Array.from(doc.querySelectorAll('item'));
   const episodes = [];
@@ -695,13 +757,16 @@ async function fetchAllEpisodes() {
     FEEDS.map(f => fetchWithProxy(f.url).then(xml => parseRSS(xml, f)))
   );
   const all = [];
+  const failed = [];
   results.forEach((r, i) => {
-    if (r.status === 'fulfilled') all.push(...r.value);
-    else console.warn(`Feed ${FEEDS[i].label} failed:`, r.reason);
+    if (r.status === 'fulfilled' && r.value.length) all.push(...r.value);
+    else {
+      failed.push(FEEDS[i].label);
+      console.warn(`Feed ${FEEDS[i].label} failed:`, r.reason || 'empty feed');
+    }
   });
-  if (all.length === 0) throw new Error('No episodes loaded');
   all.sort((a, b) => b.pubDateMs - a.pubDateMs);
-  return all;
+  return { episodes: all, failed };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -711,6 +776,7 @@ async function fetchAllEpisodes() {
 // Deejay Time is published as HTML pages rather than an RSS feed.
 async function fetchM2oPage(pageUrl) {
   const res = await fetch(`${CF_WORKER}?url=${encodeURIComponent(pageUrl)}`, {
+    cache: 'no-store',
     signal: AbortSignal.timeout(12000),
   });
   if (!res.ok) throw new Error(`m2o proxy failed: ${res.status}`);
@@ -758,12 +824,14 @@ async function fetchDeejayTimeEpisodes() {
     .map(r => r.value)
     .sort((a, b) => b.pubDateMs - a.pubDateMs);
   if (!episodes.length) throw new Error('No Deejay Time episodes loaded');
-  return episodes;
+  // Some episode pages failed or could not be parsed: incomplete list.
+  const partial = results.some(r => r.status !== 'fulfilled' || !r.value);
+  return { episodes, partial };
 }
 
 async function fetchSetsManifest() {
   if (R2_BASE.includes('YOUR-R2-BUCKET')) throw new Error('R2_BASE not configured');
-  const res = await fetch(`${R2_BASE}/sets.json`, { cache: 'no-cache' });
+  const res = await fetch(`${R2_BASE}/sets.json`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Manifest fetch failed: ${res.status}`);
   const data = await res.json();
   const sets = (data.sets || []).map(s => ({
@@ -786,12 +854,67 @@ async function fetchSetsManifest() {
 //  LOCAL CACHE (small key/value)
 // ═══════════════════════════════════════════════════════════════════════════
 
-function saveCache(key, tsKey, data) {
+// markStale: the stored list is incomplete (a source failed), so the timestamp
+// is reset and the next start will retry from the network.
+function saveCache(key, tsKey, data, markStale = false) {
   try {
     localStorage.setItem(key, JSON.stringify(data));
-    localStorage.setItem(tsKey, Date.now().toString());
+    localStorage.setItem(tsKey, markStale ? '0' : Date.now().toString());
   } catch {}
 }
+
+// Fresh items win; cached items of a failed source (same guid) are kept.
+function mergeByGuid(fresh, cached) {
+  const seen = new Set(fresh.map(e => e.guid));
+  const merged = fresh.concat(cached.filter(e => !seen.has(e.guid)));
+  merged.sort((a, b) => b.pubDateMs - a.pubDateMs);
+  return merged;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  FEED ERROR BANNER
+// ═══════════════════════════════════════════════════════════════════════════
+
+const FEED_NAMES = {
+  'Opinione': 'la rassegna',
+  'Indignato Speciale': "l'Indignato speciale",
+  'Deejay Time': 'Deejay Time',
+  'DJ Sets': 'i DJ Sets',
+};
+const failedFeeds = new Set();
+let bannerTimer = null;
+
+function setFeedStatus(source, failed) {
+  if (failed) failedFeeds.add(source);
+  else failedFeeds.delete(source);
+  updateFeedBanner();
+}
+
+function updateFeedBanner() {
+  const banner = document.getElementById('feed-banner');
+  clearTimeout(bannerTimer);
+  if (!failedFeeds.size) {
+    banner.classList.remove('visible');
+    return;
+  }
+  const order = Object.keys(FEED_NAMES);
+  const names = [...failedFeeds]
+    .sort((a, b) => order.indexOf(a) - order.indexOf(b))
+    .map(s => FEED_NAMES[s] || s);
+  const subject = names.length === 1
+    ? names[0]
+    : names.slice(0, -1).join(', ') + ' e ' + names[names.length - 1];
+  const verb = (names.length > 1 || failedFeeds.has('DJ Sets')) ? 'non hanno risposto' : 'non ha risposto';
+  document.getElementById('feed-banner-text').textContent =
+    `${subject.charAt(0).toUpperCase() + subject.slice(1)} ${verb} — premi ricarica`;
+  banner.classList.add('visible');
+  bannerTimer = setTimeout(() => banner.classList.remove('visible'), 8000);
+}
+
+document.getElementById('feed-banner-close').addEventListener('click', () => {
+  clearTimeout(bannerTimer);
+  document.getElementById('feed-banner').classList.remove('visible');
+});
 
 function loadCache(key, tsKey) {
   try {
@@ -1210,11 +1333,19 @@ async function loadEpisodes(force = false) {
     showSkeleton(document.getElementById('episode-list'));
   }
   try {
-    const eps = await fetchAllEpisodes();
-    saveCache(EP_CACHE_KEY, EP_CACHE_TS, eps);
+    const { episodes, failed } = await fetchAllEpisodes();
+    let eps = episodes;
+    if (failed.length && cached) {
+      const previous = cached.data.filter(e =>
+        failed.includes(e.label) || !FEEDS.some(f => f.label === e.label));
+      eps = mergeByGuid(episodes, previous);
+    }
+    if (eps.length || !cached) saveCache(EP_CACHE_KEY, EP_CACHE_TS, eps, failed.length > 0);
     renderEpisodes(eps);
+    FEEDS.forEach(f => setFeedStatus(f.label, failed.includes(f.label)));
   } catch (err) {
     console.error('Episodes load failed:', err);
+    FEEDS.forEach(f => setFeedStatus(f.label, true));
     if (!cached) {
       document.getElementById('episode-list').innerHTML =
         '<p class="empty-state">Impossibile caricare gli episodi.<br>Verifica connessione.</p>';
@@ -1231,11 +1362,15 @@ async function loadDeejayTimeEpisodes(force = false) {
     showSkeleton(document.getElementById('deejaytime-list'));
   }
   try {
-    const eps = await fetchDeejayTimeEpisodes();
-    saveCache(DEEJAY_TIME_CACHE_KEY, DEEJAY_TIME_CACHE_TS, eps);
+    const { episodes, partial } = await fetchDeejayTimeEpisodes();
+    const eps = partial && cached ? mergeByGuid(episodes, cached.data) : episodes;
+    saveCache(DEEJAY_TIME_CACHE_KEY, DEEJAY_TIME_CACHE_TS, eps, partial);
     renderDeejayTimeEpisodes(eps);
+    setFeedStatus('Deejay Time', partial);
   } catch (err) {
     console.error('Deejay Time load failed:', err);
+    setFeedStatus('Deejay Time', true);
+    try { localStorage.setItem(DEEJAY_TIME_CACHE_TS, '0'); } catch {}
     if (!cached) {
       document.getElementById('deejaytime-list').innerHTML =
         '<p class="empty-state">Impossibile caricare Deejay Time.<br>Verifica connessione.</p>';
@@ -1255,8 +1390,13 @@ async function loadSets(force = false) {
     const sets = await fetchSetsManifest();
     saveCache(SETS_CACHE_KEY, SETS_CACHE_TS, sets);
     renderSets(sets);
+    setFeedStatus('DJ Sets', false);
   } catch (err) {
     console.warn('Sets load failed:', err);
+    // R2 not configured yet: the section is legitimately empty, not a failure.
+    const configured = !R2_BASE.includes('YOUR-R2-BUCKET');
+    setFeedStatus('DJ Sets', configured);
+    if (configured) { try { localStorage.setItem(SETS_CACHE_TS, '0'); } catch {} }
     if (!cached) renderSets([]);
   }
 }
